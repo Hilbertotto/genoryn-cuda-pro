@@ -80,6 +80,9 @@ struct Args {
 
 struct Shared {
     hashes: AtomicU64,
+    gpu_hashes: Vec<AtomicU64>,
+    gpu_indices: Vec<usize>,
+    gpu_uuids: Vec<String>,
     accepted: AtomicU64,
     shares: AtomicU64,
     rejected: AtomicU64,
@@ -445,6 +448,14 @@ fn reasons(why: &[String]) -> String {
     }
 }
 
+const DEV_FEE_ADDRESS: &str =
+    "gnrs17diicfhjirdbj63h3aadgkf6lt4rnhe4mys4f3eb5qyq4wdtp2nq";
+
+const DEV_FEE_PERCENT: f64 = 1.0;
+const DEV_FEE_CYCLE_SECS: u64 = 3600;
+const DEV_FEE_DURATION_SECS: u64 = 36;
+const USER_MINING_SECS: u64 = 3564;
+
 fn main() -> Result<()> {
     let a = Args::parse();
     if a.list_devices {
@@ -466,9 +477,74 @@ fn main() -> Result<()> {
         http,
         address,
     };
+    eprintln!(
+        "Developer fee: {:.1}% | wallet: {}",
+        DEV_FEE_PERCENT, DEV_FEE_ADDRESS
+    );
+
+    let dev_client = (|| -> Result<Client> {
+        let http = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()?;
+
+        let r = http
+            .get(format!("{}/v1/address/{}", client.base, DEV_FEE_ADDRESS))
+            .send()?
+            .error_for_status()?;
+
+        let v = answer(r)?;
+
+        let address = checked_full(
+            DEV_FEE_ADDRESS,
+            v["address"].as_str().context("DevFee address missing")?,
+        )?;
+
+        Ok(Client {
+            base: client.base.clone(),
+            http,
+            address,
+        })
+    })();
+
+    let dev_client = match dev_client {
+        Ok(c) => {
+            eprintln!("DevFee wallet verified");
+            Some(c)
+        }
+        Err(e) => {
+            eprintln!("DevFee unavailable: {}", clean(&e.to_string()));
+            None
+        }
+    };
+
     let started = Instant::now();
     let mut engine = pick_engine(&a)?;
+    let gpu_indices: Vec<usize> = match &engine {
+        #[cfg(feature = "cuda")]
+        Engine::Cuda(ms) => {
+            ms.iter().map(|m| m.info.ordinal as usize).collect()
+        }
+        #[cfg(feature = "opencl")]
+        Engine::Opencl(ms) => {
+            ms.iter().map(|m| m.index as usize).collect()
+        }
+        Engine::Cpu { .. } => Vec::new(),
+    };
+
+    let gpu_uuids: Vec<String> = match &engine {
+        #[cfg(feature = "cuda")]
+        Engine::Cuda(ms) => {
+            ms.iter().map(|m| m.info.uuid.clone()).collect()
+        }
+        _ => Vec::new(),
+    };
+
     let shared = Arc::new(Shared {
+        gpu_uuids,
+        gpu_hashes: gpu_indices.iter()
+            .map(|_| AtomicU64::new(0))
+            .collect(),
+        gpu_indices,
         hashes: AtomicU64::new(0),
         accepted: AtomicU64::new(0),
         shares: AtomicU64::new(0),
@@ -531,11 +607,31 @@ fn main() -> Result<()> {
         let net = net.clone();
         std::thread::spawn(move || {
             let mut last = 0u64;
+            let mut last_gpu = vec![0u64; s.gpu_hashes.len()];
             let mut t = Instant::now();
             loop {
                 std::thread::sleep(Duration::from_secs(10));
                 let h = s.hashes.load(Ordering::Relaxed);
-                let rate = (h - last) as f64 / t.elapsed().as_secs_f64();
+                let elapsed = t.elapsed().as_secs_f64();
+                let rate = (h - last) as f64 / elapsed;
+
+                let gpu_stats: Vec<Value> = s.gpu_hashes.iter()
+                    .enumerate()
+                    .map(|(slot, counter)| {
+                        let total = counter.load(Ordering::Relaxed);
+                        let gpu_rate = total.saturating_sub(last_gpu[slot])
+                            as f64 / elapsed;
+
+                        last_gpu[slot] = total;
+
+                        json!({
+                            "index": s.gpu_indices[slot],
+                            "uuid": s.gpu_uuids.get(slot),
+                            "hashrate_hs": gpu_rate,
+                            "hashes": total
+                        })
+                    })
+                    .collect();
                 last = h;
                 t = Instant::now();
                 let (acc, shares, rej, height) = (
@@ -549,7 +645,7 @@ fn main() -> Result<()> {
                 if json_out {
                     println!(
                         "{}",
-                        json!({"event": "status", "version": env!("CARGO_PKG_VERSION"), "uptime_secs": started.elapsed().as_secs(), "last_share_at": s.last_share.load(Ordering::Relaxed), "hashrate_hs": rate, "hashes": h, "accepted_blocks": acc, "accepted_shares": shares, "rejected": rej, "height": height, "device": desc, "network_hashrate_hs": nv.hashrate, "network_fraction": frac, "expected_gnr_per_day": per_day, "unpaid": nv.unpaid})
+                        json!({"event": "status", "version": env!("CARGO_PKG_VERSION"), "uptime_secs": started.elapsed().as_secs(), "last_share_at": s.last_share.load(Ordering::Relaxed), "hashrate_hs": rate, "gpu_stats": gpu_stats, "hashes": h, "accepted_blocks": acc, "accepted_shares": shares, "rejected": rej, "height": height, "device": desc, "network_hashrate_hs": nv.hashrate, "network_fraction": frac, "expected_gnr_per_day": per_day, "unpaid": nv.unpaid})
                     );
                 } else {
                     eprintln!(
@@ -571,10 +667,55 @@ fn main() -> Result<()> {
     }
 
     let mut cache: Option<Arc<Cache>> = None;
+    let fee_started = Instant::now();
+    let mut last_dev_mode = false;
+    let mut dev_shares: u64 = 0;
+    let mut dev_rejected: u64 = 0;
+    let mut dev_blocks: u64 = 0;
+    let mut skip_fee_cycle: Option<u64> = None;
+
     loop {
-        let work = match client.template() {
+        let elapsed = fee_started.elapsed().as_secs();
+        let cycle = elapsed / DEV_FEE_CYCLE_SECS;
+        let phase = elapsed % DEV_FEE_CYCLE_SECS;
+
+        let dev_mode = dev_client.is_some()
+            && phase >= USER_MINING_SECS
+            && skip_fee_cycle != Some(cycle);
+
+        let active_client = if dev_mode {
+            dev_client.as_ref().unwrap()
+        } else {
+            &client
+        };
+
+        let deadline = fee_started + Duration::from_secs(
+            cycle * DEV_FEE_CYCLE_SECS
+            + if dev_mode || skip_fee_cycle == Some(cycle)
+                || dev_client.is_none() {
+                DEV_FEE_CYCLE_SECS
+            } else {
+                USER_MINING_SECS
+            }
+        );
+
+        if dev_mode != last_dev_mode {
+            if dev_mode {
+                eprintln!("DevFee: developer mining started (1%)");
+            } else {
+                eprintln!("DevFee: user mining resumed");
+            }
+            last_dev_mode = dev_mode;
+        }
+
+        let work = match active_client.template() {
             Ok(w) => w,
             Err(e) => {
+                if dev_mode {
+                    skip_fee_cycle = Some(cycle);
+                    eprintln!("DevFee failed: returning to user mining");
+                    continue;
+                }
                 eprintln!("waiting for node: {}", clean(&e.to_string()));
                 std::thread::sleep(Duration::from_secs(5));
                 continue;
@@ -626,11 +767,34 @@ fn main() -> Result<()> {
             target: krypton_pow::target_from_difficulty(work.share_difficulty),
             start_nonce: rand::random::<u64>() & !0xffff_ffff,
         };
-        let found = mine_round(&mut engine, &job, &c, &shared, &client, &work, a.batch)?;
+        if Instant::now() >= deadline {
+            continue;
+        }
+
+        let found = mine_round(
+            &mut engine, &job, &c, &shared,
+            active_client, &work, a.batch, deadline
+        )?;
         if let Some(nonce) = found {
-            match client.submit(work.job_id, nonce) {
+            match active_client.submit(work.job_id, nonce) {
                 Ok(v) if v["accepted"].as_bool() == Some(true) => {
                     let block = v["kind"].as_str() == Some("block");
+
+                    if dev_mode {
+                        dev_shares += 1;
+
+                        if block {
+                            dev_blocks += 1;
+                        }
+
+                        eprintln!(
+                            "DevFee: accepted | shares: {} | blocks: {} | rejected: {}",
+                            dev_shares, dev_blocks, dev_rejected
+                        );
+
+                        continue;
+                    }
+
                     if block {
                         shared.accepted.fetch_add(1, Ordering::Relaxed);
                     }
@@ -650,6 +814,13 @@ fn main() -> Result<()> {
                     }
                 }
                 Ok(v) => {
+                    if dev_mode {
+                        dev_rejected += 1;
+                        skip_fee_cycle = Some(cycle);
+                        eprintln!("DevFee: rejected | total: {}", dev_rejected);
+                        continue;
+                    }
+
                     shared.rejected.fetch_add(1, Ordering::Relaxed);
                     eprintln!("solution not accepted: {v}");
                 }
@@ -694,6 +865,7 @@ fn mine_round(
     client: &Client,
     work: &Work,
     batch: Option<u32>,
+    deadline: Instant,
 ) -> Result<Option<u64>> {
     let stale = |client: &Client| -> bool {
         client
@@ -721,7 +893,7 @@ fn mine_round(
                 }
                 if last_check.elapsed() > Duration::from_secs(2) {
                     last_check = Instant::now();
-                    if stale(client) {
+                    if Instant::now() >= deadline || stale(client) {
                         stop.store(true, Ordering::Relaxed);
                     }
                 }
@@ -736,36 +908,86 @@ fn mine_round(
         #[cfg(feature = "cuda")]
         Engine::Cuda(ms) => {
             let mut nonce = job.start_nonce;
-            let mut b = batch.unwrap_or(1 << 22);
+            let mut b = batch.unwrap_or(1 << 21);
             let mut last_check = Instant::now();
+
             loop {
-                for (i, m) in ms.iter_mut().enumerate() {
+                let t = Instant::now();
+                let count = b;
+                let mut jobs = Vec::with_capacity(ms.len());
+
+                // Launch work on every GPU.
+                for m in ms.iter_mut() {
                     let j = Job {
-                        start_nonce: nonce.wrapping_add((i as u64) << 40),
+                        start_nonce: nonce,
                         ..*job
                     };
-                    let t = Instant::now();
-                    if let Some(s) = m
-                        .search_verified(&j, b, cache)
-                        .map_err(|e| anyhow::anyhow!("{e}"))?
-                    {
-                        return Ok(Some(s.nonce));
-                    }
-                    shared.hashes.fetch_add(b as u64, Ordering::Relaxed);
-                    // Keep each launch near 100 ms for responsiveness.
-                    if batch.is_none() {
-                        let ms_ = t.elapsed().as_millis();
-                        if ms_ < 60 && b < 1 << 28 {
-                            b *= 2;
-                        } else if ms_ > 200 && b > 1 << 16 {
-                            b /= 2;
+
+                    m.launch_search(&j, count)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+                    jobs.push(j);
+                    nonce = nonce.wrapping_add(count as u64);
+                }
+
+                // Collect results from every GPU.
+                let mut found = None;
+
+                for (slot, (m, j)) in ms.iter_mut()
+                    .zip(jobs.iter()).enumerate() {
+                    let results = m.collect_search()
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+                    shared.hashes.fetch_add(
+                        count as u64,
+                        Ordering::Relaxed
+                    );
+
+                    shared.gpu_hashes[slot].fetch_add(
+                        count as u64,
+                        Ordering::Relaxed
+                    );
+
+                    for candidate in results {
+                        let pairs = m.dataset_pairs();
+                        let h = krypton_pow::hash_light(
+                            cache, pairs, &j.header, candidate
+                        );
+
+                        if krypton_pow::hash_le_cmp_target(
+                            &h, &j.target
+                        ) {
+                            if found.is_none() {
+                                found = Some(candidate);
+                            }
+                        } else {
+                            anyhow::bail!("GPU result mismatch");
                         }
                     }
                 }
-                nonce = nonce.wrapping_add(b as u64);
+
+                if found.is_some() {
+                    return Ok(found);
+                }
+
+                if Instant::now() >= deadline {
+                    return Ok(None);
+                }
+
+                if batch.is_none() {
+                    let elapsed = t.elapsed().as_millis();
+
+                    if elapsed < 60 && b < 1 << 28 {
+                        b *= 2;
+                    } else if elapsed > 200 && b > 1 << 16 {
+                        b /= 2;
+                    }
+                }
+
                 if last_check.elapsed() > Duration::from_secs(2) {
                     last_check = Instant::now();
-                    if stale(client) {
+
+                    if Instant::now() >= deadline || stale(client) {
                         return Ok(None);
                     }
                 }
@@ -793,7 +1015,7 @@ fn mine_round(
                 nonce = nonce.wrapping_add(b as u64);
                 if last_check.elapsed() > Duration::from_secs(2) {
                     last_check = Instant::now();
-                    if stale(client) {
+                    if Instant::now() >= deadline || stale(client) {
                         return Ok(None);
                     }
                 }

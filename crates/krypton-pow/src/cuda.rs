@@ -29,8 +29,26 @@ fn e<E: std::fmt::Debug>(x: E) -> GpuError {
 #[derive(Clone, Debug)]
 pub struct DeviceInfo {
     pub ordinal: usize,
+    pub uuid: String,
     pub name: String,
     pub memory_bytes: usize,
+}
+
+fn gpu_uuid(ctx: &CudaContext) -> Result<String, GpuError> {
+    let raw = ctx.uuid().map_err(e)?;
+    let hex = raw.bytes.iter()
+        .map(|b| format!("{:02x}", *b as u8))
+        .collect::<Vec<_>>()
+        .join("");
+
+    Ok(format!(
+        "GPU-{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    ))
 }
 
 pub fn devices() -> Result<Vec<DeviceInfo>, GpuError> {
@@ -42,6 +60,7 @@ pub fn devices() -> Result<Vec<DeviceInfo>, GpuError> {
         let ctx = CudaContext::new(ordinal).map_err(e)?;
         v.push(DeviceInfo {
             ordinal,
+            uuid: gpu_uuid(&ctx)?,
             name: ctx.name().map_err(e)?,
             memory_bytes: ctx.total_mem().map_err(e)?,
         });
@@ -69,6 +88,7 @@ impl CudaMiner {
             .map_err(e)?;
         let info = DeviceInfo {
             ordinal,
+            uuid: gpu_uuid(&ctx)?,
             name: ctx.name().map_err(e)?,
             memory_bytes: ctx.total_mem().map_err(e)?,
         };
@@ -82,6 +102,7 @@ impl CudaMiner {
                 GpuError::Cuda(m)
             }
         })?;
+        ctx.set_blocking_synchronize().map_err(e)?;
         let stream = ctx.default_stream();
         let results = stream
             .alloc_zeros::<u32>(1 + 2 * MAX_RESULTS as usize)
@@ -100,6 +121,10 @@ impl CudaMiner {
             target,
             cache_items: 0,
         })
+    }
+
+    pub fn dataset_pairs(&self) -> u32 {
+        self.dataset.as_ref().map(|d| d.2).unwrap_or(0)
     }
 
     pub fn epoch(&self) -> Option<u64> {
@@ -144,7 +169,7 @@ impl CudaMiner {
     }
 
     /// Searches `count` nonces starting at `job.start_nonce`.
-    pub fn search(&mut self, job: &Job, count: u32) -> Result<Vec<u64>, GpuError> {
+    pub fn launch_search(&mut self, job: &Job, count: u32) -> Result<(), GpuError> {
         let (_, ds, pairs) = self
             .dataset
             .as_ref()
@@ -175,11 +200,20 @@ impl CudaMiner {
             .arg(&mut self.results)
             .arg(&max);
         unsafe { b.launch(cfg) }.map_err(e)?;
+        Ok(())
+    }
+
+    pub fn collect_search(&mut self) -> Result<Vec<u64>, GpuError> {
         let r = self.stream.clone_dtoh(&self.results).map_err(e)?;
         let found = (r[0] as usize).min(MAX_RESULTS as usize);
         Ok((0..found)
             .map(|i| r[1 + 2 * i] as u64 | ((r[2 + 2 * i] as u64) << 32))
             .collect())
+    }
+
+    pub fn search(&mut self, job: &Job, count: u32) -> Result<Vec<u64>, GpuError> {
+        self.launch_search(job, count)?;
+        self.collect_search()
     }
 
     /// Search and re-verify every candidate on the CPU with the light algorithm.

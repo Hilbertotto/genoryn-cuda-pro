@@ -19,7 +19,7 @@ rayon.workspace = true
 num_cpus.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-cudarc = { version = "0.19", default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12000"], optional = true }
+cudarc = { version = "0.19", default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12010"], optional = true }
 opencl3 = { version = "0.12", optional = true }
 
 [dev-dependencies]
