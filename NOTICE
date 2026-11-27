@@ -1,0 +1,22 @@
+Genoryn CUDA Pro v1.0.57
+
+Original project: Genoryn
+Original author: Zarazi Sokani
+Upstream: https://github.com/genoryn/genoryn
+
+Modified by Hilbertotto, 2026.
+
+Modifications:
+- Parallel multi-GPU CUDA execution
+- Reduced CPU utilization
+- CUDA blocking synchronization
+- Per-GPU hashrate statistics
+- GPU UUID and PCI bus mapping
+- HiveOS custom miner integration
+- 1% developer fee
+
+This is an unofficial modified version.
+It is not an official Genoryn release.
+
+Original license: MIT OR Apache-2.0.
+See LICENSE-MIT and LICENSE-APACHE.
